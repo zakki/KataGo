@@ -265,7 +265,7 @@ searchFactorWhenWinningThreshold = 0.95
 # GPU settings
 # ===========================================================================
 # This section configures GPU settings.
-#
+$$WINML_SETTINGS
 # Maximum number of positions to send to a single GPU at once. The default
 # value is roughly equal to numSearchThreads, but can be specified manually
 # if running out of memory, or using multiple GPUs that expect to share work.
@@ -497,6 +497,18 @@ string GTPConfig::makeConfig(
     testAssert(pos != string::npos);
     config.replace(pos, key.size(), replacement);
   };
+
+#ifdef KATAGO_WINML
+  // genconfig parses this same template for tuning before writing the final config.
+  replace("$$WINML_SETTINGS",
+          "onnxProvider = winml\n"
+          "# onnxWinMLDeviceType = AUTO  # AUTO, NPU, GPU or CPU\n"
+          "# onnxWinMLAutoInstall = false  # Allow Windows to download certified providers.\n"
+          "# onnxWinMLExecutionProvider = AUTO\n"
+          "# onnxWinMLAllowFallback = true\n");
+#else
+  replace("$$WINML_SETTINGS", "#");
+#endif
 
   if(rules.koRule == Rules::KO_SIMPLE)      replace("$$KO_RULE", "koRule = SIMPLE  # options: SIMPLE, POSITIONAL, SITUATIONAL");
   else if(rules.koRule == Rules::KO_POSITIONAL)  replace("$$KO_RULE", "koRule = POSITIONAL  # options: SIMPLE, POSITIONAL, SITUATIONAL");
