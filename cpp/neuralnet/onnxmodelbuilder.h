@@ -89,6 +89,11 @@ namespace OnnxModelBuilder {
     // declarations.
     bool danglingInputNotDeclaredLast;
 
+    // Distinct non-empty symbolic names of the batch dimension (dim 0) on graph inputs.
+    std::vector<std::string> batchDimParams;
+    // True if any graph input has a symbolic batch dimension with no dim_param name.
+    bool hasUnnamedBatchDim;
+
     LoadResult();
   };
 

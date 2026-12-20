@@ -998,7 +998,9 @@ LoadResult::LoadResult()
     sourceSha256(),
     trunkTipAndHeadNodeNames(),
     rmsNormNodeNames(),
-    danglingInputNotDeclaredLast(false)
+    danglingInputNotDeclaredLast(false),
+    batchDimParams(),
+    hasUnnamedBatchDim(false)
 {}
 
 Result build(
@@ -1509,7 +1511,9 @@ void checkGraphIO(
   const vector<ExpectedTensor>& expected,
   bool isInput,
   int nnXLen,
-  int nnYLen
+  int nnYLen,
+  vector<string>* batchDimParamsOut = nullptr,
+  bool* hasUnnamedBatchDimOut = nullptr
 ) {
   const char* inOrOut = isInput ? "input" : "output";
   // Initializers may also be declared as graph inputs (a legacy ONNX convention some tooling
@@ -1531,11 +1535,22 @@ void checkGraphIO(
     declared[vi.name()] = &vi;
   }
 
+  set<string> seenBatchDims;
   for(const ExpectedTensor& e : expected) {
     auto iter = declared.find(e.name);
     if(iter == declared.end())
       reader.fail(string("graph has no ") + inOrOut + " named '" + e.name + "'");
     checkTensorMatches(reader, *iter->second, e, nnXLen, nnYLen, inOrOut);
+    if(batchDimParamsOut != nullptr || hasUnnamedBatchDimOut != nullptr) {
+      const onnx::TensorShapeProto::Dimension& dim0 = iter->second->type().tensor_type().shape().dim(0);
+      if(dim0.has_dim_param() && !dim0.dim_param().empty()) {
+        if(batchDimParamsOut != nullptr && seenBatchDims.insert(dim0.dim_param()).second)
+          batchDimParamsOut->push_back(dim0.dim_param());
+      }
+      else if(hasUnnamedBatchDimOut != nullptr) {
+        *hasUnnamedBatchDimOut = true;
+      }
+    }
     declared.erase(iter);
   }
   if(!declared.empty()) {
@@ -1768,7 +1783,9 @@ LoadResult load(
     if(descBuf.metaEncoderVersion > 0)
       expectedInputs.push_back({INPUT_META, descBuf.numInputMetaChannels, false});
     expectedInputs.push_back({INPUT_MASK, 1, true});
-    checkGraphIO(reader, model.graph(), expectedInputs, true, nnXLen, nnYLen);
+    checkGraphIO(
+      reader, model.graph(), expectedInputs, true, nnXLen, nnYLen,
+      &result.batchDimParams, &result.hasUnnamedBatchDim);
 
     vector<ExpectedTensor> expectedOutputs;
     expectedOutputs.push_back({OUTPUT_POLICY_PASS, descBuf.numPolicyChannels, false});
