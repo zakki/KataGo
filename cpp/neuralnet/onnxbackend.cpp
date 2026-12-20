@@ -26,6 +26,11 @@
 #include "../neuralnet/onnxmodelbuilder.h"
 
 #include <onnxruntime_cxx_api.h>
+#ifdef KATAGO_WINML
+#include <filesystem>
+#include <roapi.h>
+#include <WinMLEpCatalog.h>
+#endif
 #ifdef __APPLE__
 #include <coreml_provider_factory.h>
 #endif
@@ -56,6 +61,9 @@ using namespace std;
 // Exposing a new provider takes an entry here plus an AppendExecutionProvider_* branch in
 // ComputeHandle.
 static const char* const kKnownProviders[] = {
+#ifdef KATAGO_WINML
+  "winml",
+#endif
   "cpu", "openvino", "cuda", "tensorrt", "migraphx", "coreml", "directml",
 };
 
@@ -144,13 +152,186 @@ const ModelDesc& NeuralNet::getModelDesc(const LoadedModel* loadedModel) {
 
 //--------------------------------------------------------------
 
-// The provider choice is required rather than defaulted, since a cpu default silently runs
-// many times slower than the user's hardware allows.
+static void logAndShow(Logger* logger, const string& msg);
+
+#ifdef KATAGO_WINML
+// Collect entries first. Preparing a provider can change the catalog and its library paths.
+struct WinMLCatalog {
+  struct PendingEp {
+    string name;
+    string packageFamilyName;
+  };
+
+  Ort::Env& env;
+  string requested;
+  vector<PendingEp> pending;
+  bool preparing;
+  set<string> alreadyLoaded;
+  set<string> registered;
+  Logger* logger;
+
+  static BOOL CALLBACK visit(WinMLEpHandle, const WinMLEpInfo* info, void* data) {
+    auto& self = *static_cast<WinMLCatalog*>(data);
+    if(!info || !info->name || info->certification != WinMLEpCertification_Certified)
+      return TRUE;
+    try {
+      if(self.preparing) {
+        if(info->readyState != WinMLEpReadyState_Ready &&
+           (self.requested == "auto" || self.requested == Global::toLower(info->name))) {
+          self.pending.push_back({
+            info->name,
+            info->packageFamilyName ? string(info->packageFamilyName) : string()
+          });
+        }
+      }
+      else if(info->readyState == WinMLEpReadyState_Ready && info->libraryPath && info->libraryPath[0] != '\0') {
+        const string lowerName = Global::toLower(info->name);
+        // Ort::Env shares a process-wide OrtEnv while any context is alive, so skip providers
+        // already registered by an earlier context (or duplicate catalog entry) to avoid
+        // duplicate-registration errors.
+        if(!self.alreadyLoaded.count(lowerName)) {
+          self.env.RegisterExecutionProviderLibrary(info->name, std::filesystem::u8path(info->libraryPath).wstring());
+          self.alreadyLoaded.insert(lowerName);
+        }
+        self.registered.insert(lowerName);
+      }
+    }
+    catch(const std::exception& e) {
+      logAndShow(self.logger, string("WinML: cannot process ") + info->name + ": " + e.what());
+    }
+    return TRUE;
+  }
+
+  void load() {
+    static std::mutex catalogMutex;
+    std::lock_guard<std::mutex> lock(catalogMutex);
+
+    HRESULT init = RoInitialize(RO_INIT_MULTITHREADED);
+    if(FAILED(init) && init != RPC_E_CHANGED_MODE)
+      throw StringError(Global::strprintf("WinML: RoInitialize failed, HRESULT 0x%08lX", (unsigned long)init));
+    WinMLEpCatalogHandle catalog = nullptr;
+    HRESULT hr = WinMLEpCatalogCreate(&catalog);
+    if(SUCCEEDED(hr)) {
+      if(preparing) {
+        hr = WinMLEpCatalogEnumProviders(catalog, visit, this);
+        for(const PendingEp& item : pending) {
+          WinMLEpHandle ep = nullptr;
+          const char* pfn = item.packageFamilyName.empty() ? nullptr : item.packageFamilyName.c_str();
+          HRESULT ready = WinMLEpCatalogFindProvider(catalog, item.name.c_str(), pfn, &ep);
+          WinMLEpCertification cert = WinMLEpCertification_Unknown;
+          if(SUCCEEDED(ready) && ep)
+            ready = WinMLEpGetCertification(ep, &cert);
+          if(SUCCEEDED(ready) && cert == WinMLEpCertification_Certified)
+            ready = WinMLEpEnsureReady(ep);
+          if(FAILED(ready))
+            logAndShow(logger, Global::strprintf(
+              "WinML: %s setup failed (HRESULT 0x%08lX)", item.name.c_str(), (unsigned long)ready));
+        }
+        preparing = false;
+      }
+      if(SUCCEEDED(hr)) {
+        for(auto device : env.GetEpDevices())
+          alreadyLoaded.insert(Global::toLower(device.EpName()));
+        hr = WinMLEpCatalogEnumProviders(catalog, visit, this);
+      }
+      WinMLEpCatalogRelease(catalog);
+    }
+    if(SUCCEEDED(init))
+      RoUninitialize();
+    if(FAILED(hr))
+      throw StringError(Global::strprintf("WinML: provider catalog failed, HRESULT 0x%08lX", (unsigned long)hr));
+  }
+};
+
+static string winMLDeviceType(ConfigParser& cfg) {
+  const string type = cfg.contains("onnxWinMLDeviceType") ? Global::toUpper(cfg.getString("onnxWinMLDeviceType")) : "AUTO";
+  if(type != "AUTO" && type != "NPU" && type != "GPU" && type != "CPU")
+    throw StringError("WinML: onnxWinMLDeviceType must be AUTO, NPU, GPU or CPU.");
+  return type;
+}
+
+static string winMLRequestedProvider(ConfigParser& cfg) {
+  return cfg.contains("onnxWinMLExecutionProvider") ? Global::toLower(cfg.getString("onnxWinMLExecutionProvider")) : "auto";
+}
+
+static bool winMLSelectsBundledCpu(const string& type, const string& ep) {
+  return (type == "CPU" || type == "AUTO") && (ep == "cpuexecutionprovider" || (type == "CPU" && ep == "auto"));
+}
+
+// Keep one hardware class per context so device indices and batch policy stay consistent.
+static string selectWinMLDevices(ConfigParser& cfg, Ort::Env& env, vector<Ort::ConstEpDevice>& devices, Logger* logger) {
+  const string type = winMLDeviceType(cfg);
+  const string ep = winMLRequestedProvider(cfg);
+  const bool fallback = !cfg.contains("onnxWinMLAllowFallback") || cfg.getBool("onnxWinMLAllowFallback");
+  const bool install = cfg.contains("onnxWinMLAutoInstall") && cfg.getBool("onnxWinMLAutoInstall");
+  if(winMLSelectsBundledCpu(type, ep))
+    return "cpu";
+  if((type == "GPU" || type == "AUTO") && ep == "dmlexecutionprovider")
+    return "directml";
+
+  WinMLCatalog catalog{env, ep, {}, install, {}, {}, logger};
+  try {
+    catalog.load();
+  }
+  catch(const StringError& e) {
+    if(!fallback)
+      throw;
+    if(logger)
+      logger->write(e.what());
+  }
+  const auto available = env.GetEpDevices();
+  auto select = [&](const string& kind, bool matchEp) -> string {
+    const bool automatic = !matchEp || ep == "auto";
+    for(const string& target : {string("NPU"), string("GPU"), string("CPU")}) {
+      if(kind != "AUTO" && target != kind)
+        continue;
+      for(auto device : available) {
+        const string name = Global::toLower(device.EpName());
+        if(!catalog.registered.count(name) || (!automatic && name != ep))
+          continue;
+        const auto hardware = device.Device().Type();
+        if((target == "NPU" && hardware == OrtHardwareDeviceType_NPU) ||
+           (target == "GPU" && hardware == OrtHardwareDeviceType_GPU) ||
+           (target == "CPU" && hardware == OrtHardwareDeviceType_CPU))
+          devices.push_back(device);
+      }
+      if(!devices.empty()) {
+        if(logger) {
+          string list;
+          for(size_t i = 0; i < devices.size(); i++)
+            list += (i == 0 ? "" : ", ") + string("[") + std::to_string(i) + "]" + devices[i].EpName();
+          logger->write("WinML: selected device class " + target + " (" + list + ")");
+        }
+        return "winml";
+      }
+      if(automatic && target == "GPU")
+        return "directml";
+    }
+    return "";
+  };
+  string selected = select(type, true);
+  if(!selected.empty())
+    return selected;
+  string message = "WinML: no matching device for " + type + " / " + ep;
+  if(!fallback)
+    throw StringError(message);
+  if(logger)
+    logger->write(message + ", trying other providers.");
+  if(type == "CPU")
+    return "cpu";
+  return select(type == "GPU" ? "GPU" : "AUTO", false);
+}
+#endif
+
+// Require an explicit provider to avoid silently running on the CPU.
 static string getRequiredProviderLowercase(ConfigParser& cfg) {
   if(!cfg.contains("onnxProvider"))
     throw StringError(
       "ONNX backend: onnxProvider is not set in the config. Set it to choose what hardware runs "
       "the neural net: openvino (Intel GPUs and NPUs), directml (DirectX 12 GPUs, Windows only), "
+#ifdef KATAGO_WINML
+      "winml (Windows NPU, GPU or CPU), "
+#endif
       "cuda or tensorrt (NVIDIA GPUs), migraphx (AMD GPUs, Linux only), or cpu (no GPU or NPU, "
       "slow).");
   return Global::toLower(cfg.getString("onnxProvider"));
@@ -176,6 +357,9 @@ struct StartupCheckCase {
 
 struct ComputeContext {
   Ort::Env env;
+#ifdef KATAGO_WINML
+  std::vector<Ort::ConstEpDevice> winmlDevices;
+#endif
   int nnXLen;
   int nnYLen;
   string providerName;
@@ -243,10 +427,15 @@ ComputeContext* NeuralNet::createComputeContext(
   // Logged before any config check can throw, since provider behavior varies across ORT versions.
   if(logger != NULL)
     logger->write("ONNX backend: ONNX Runtime version " + Ort::GetVersionString());
-  ComputeContext* ctx = new ComputeContext(nnXLen, nnYLen);
+  auto ctx = std::make_unique<ComputeContext>(nnXLen, nnYLen);
 
   // Provider selection. OpenVINO is the EP used for Intel Arc GPUs.
   ctx->providerName = getRequiredProviderLowercase(cfg);
+#ifdef KATAGO_WINML
+  if(ctx->providerName == "winml") {
+    ctx->providerName = selectWinMLDevices(cfg, ctx->env, ctx->winmlDevices, logger);
+  }
+#endif
 
   {
     bool knownProvider = false;
@@ -256,10 +445,14 @@ ComputeContext* NeuralNet::createComputeContext(
         break;
       }
     }
-    if(!knownProvider)
+    if(!knownProvider) {
+      string names;
+      for(const char* p : kKnownProviders)
+        names += (names.empty() ? string() : ", ") + p;
       throw StringError(
         "ONNX backend: unknown onnxProvider '" + ctx->providerName +
-        "'. Known providers: cpu, openvino, cuda, tensorrt, migraphx, coreml, directml.");
+        "'. Known providers: " + names + ".");
+    }
   }
 
   // OpenVINO EP options.
@@ -267,10 +460,17 @@ ComputeContext* NeuralNet::createComputeContext(
   ctx->openvinoCacheDir = cfg.contains("onnxOpenVINOCacheDir") ? cfg.getString("onnxOpenVINOCacheDir") : "";
   ctx->openvinoNumStreams = cfg.contains("onnxOpenVINONumStreams") ? cfg.getString("onnxOpenVINONumStreams") : "";
   ctx->padBatchMode = cfg.contains("onnxPadBatch") ? cfg.getEnabled("onnxPadBatch") : enabled_t::Auto;
+#ifdef KATAGO_WINML
+  if(ctx->providerName == "winml" && ctx->padBatchMode == enabled_t::Auto &&
+     !ctx->winmlDevices.empty() &&
+     ctx->winmlDevices.front().Device().Type() == OrtHardwareDeviceType_CPU)
+    ctx->padBatchMode = enabled_t::False;
+#endif
 
-  // Precision works as on other backends. Auto is the provider's default, which is FP16 for
-  // OpenVINO and FP32 for every other provider. True is FP16, which only OpenVINO supports. False
-  // is FP32, which on an NPU is done by running that thread on the CPU, see usesCpuFallback.
+  // Precision works as on other backends. Auto is the provider's default (FP16 for OpenVINO and
+  // WinML QNN NPU, FP32 for non-WinML providers, and provider-specific for other WinML catalog
+  // providers). True is FP16, which only OpenVINO and WinML QNN NPU support. False is FP32, which
+  // on an OpenVINO NPU is done by running that thread on the CPU, see usesCpuFallback.
   ctx->fp16Mode = useFP16Mode;
   if(ctx->providerName == "openvino" && cfg.contains("onnxOpenVINOPrecision")) {
     // Deprecated in favor of onnxUseFP16. FP16 and FP32 are accepted since they mean exactly
@@ -300,10 +500,10 @@ ComputeContext* NeuralNet::createComputeContext(
           "set by useFP16, or this is an FP32 evaluator created for testing.");
     }
   }
-  if(ctx->fp16Mode == enabled_t::True && ctx->providerName != "openvino")
+  if(ctx->fp16Mode == enabled_t::True && ctx->providerName != "openvino" && ctx->providerName != "winml")
     throw StringError(
       "ONNX backend: FP16 (onnxUseFP16 or useFP16 = true) is not supported with onnxProvider = " + ctx->providerName +
-      ", which runs the neural net in FP32. Only the openvino provider supports FP16.");
+      ".");
 
   // Trunk layout for transformer models. Default NHWC (channel-last), matching the TensorRT
   // backend's trtTransformerNHWC default. NHWC is markedly faster for transformer trunks on some
@@ -376,7 +576,7 @@ ComputeContext* NeuralNet::createComputeContext(
                   Global::intToString(nnXLen) + "x" + Global::intToString(nnYLen) +
                   " with provider '" + ctx->providerName + "'");
 
-  return ctx;
+  return ctx.release();
 }
 
 void NeuralNet::freeComputeContext(ComputeContext* computeContext) {
@@ -447,7 +647,7 @@ static bool padsBatchForDevice(const string& providerName, enabled_t padBatchMod
   if(padBatchMode == enabled_t::False)
     return false;
 
-  if(providerName == "directml")
+  if(providerName == "directml" || providerName == "winml")
     return true;
   if(providerName == "openvino") {
     if(deviceListIncludesNpu(deviceType))
@@ -518,14 +718,18 @@ struct ComputeHandle {
 
   // Pad short batches out to a constant number of rows, see shouldPadBatch().
   bool padBatch;
-  // Only the OpenVINO provider runs the fp32 graph at FP16, which it does unless in FP32 mode.
+  // True when KataGo knows the provider runs the fp32 graph at FP16 (OpenVINO and WinML QNN NPU,
+  // unless FP32 mode was requested).
   bool usingFP16;
+#ifdef KATAGO_WINML
+  string winmlSelectedEp;
+#endif
 
   // isCpuReference makes a handle on ONNX Runtime's CPU provider in FP32, whatever the config says,
   // to compute the reference outputs of the startup check.
   ComputeHandle(
     ComputeContext* context, const LoadedModel& loadedModel, Logger* logger, int deviceIdxForThread, int serverThreadIdx,
-    bool requireExactNNLen, bool transformerNHWC, bool isCpuReference)
+    bool requireExactNNLen, bool transformerNHWC, bool isCpuReference, int maxBatchSize)
     : ctx(context),
       modelVersion(loadedModel.modelDesc.modelVersion),
       numInputChannels(loadedModel.modelDesc.numInputChannels),
@@ -608,6 +812,7 @@ struct ComputeHandle {
       }
     }
 
+    (void)maxBatchSize;  // Used only by Windows ML.
     Ort::SessionOptions sessionOpts;
 
     const string provider = isCpuReference ? string("cpu") : getThreadProvider(ctx, serverThreadIdx);
@@ -748,6 +953,55 @@ struct ComputeHandle {
         );
       }
     }
+#ifdef KATAGO_WINML
+    else if(provider == "winml") {
+      const auto& devices = ctx->winmlDevices;
+      const size_t idx = (size_t)std::max(0, deviceIdxForThread);
+      if(idx >= devices.size())
+        throw StringError("WinML: device index out of range, matching devices: " + std::to_string(devices.size()));
+      const auto device = devices[idx];
+      winmlSelectedEp = device.EpName();
+      if(logger)
+        logger->write("WinML: selected provider " + winmlSelectedEp + " (device " + std::to_string(idx) + ")");
+      const bool isNpu = device.Device().Type() == OrtHardwareDeviceType_NPU;
+      if(!padBatch && isNpu)
+        throw StringError("WinML NPU requires onnxPadBatch = auto or true.");
+      if(padBatch) {
+        if(loadedModel.isExternalOnnx) {
+          if(loadedModel.externalOnnx.hasUnnamedBatchDim) {
+            if(isNpu)
+              throw StringError(
+                "WinML NPU requires a named symbolic batch dimension (e.g. 'batch') on all graph inputs "
+                "to fix the batch size to " + std::to_string(maxBatchSize) + ", but external ONNX model '" +
+                loadedModel.modelFileName + "' has an unnamed symbolic batch dimension.");
+            logAndShow(
+              logger,
+              "WinML: WARNING - external ONNX model has an unnamed symbolic batch dimension; "
+              "cannot override batch size to " + std::to_string(maxBatchSize) + ".");
+          }
+          for(const string& dimName : loadedModel.externalOnnx.batchDimParams)
+            Ort::ThrowOnError(Ort::GetApi().AddFreeDimensionOverrideByName(sessionOpts, dimName.c_str(), maxBatchSize));
+        }
+        else {
+          Ort::ThrowOnError(Ort::GetApi().AddFreeDimensionOverrideByName(sessionOpts, "batch", maxBatchSize));
+        }
+      }
+      std::unordered_map<string,string> options;
+      if(winmlSelectedEp == "QNNExecutionProvider" && isNpu) {
+        options["enable_htp_fp16_precision"] = ctx->fp16Mode == enabled_t::False ? "0" : "1";
+        usingFP16 = ctx->fp16Mode != enabled_t::False;
+      }
+      else if(ctx->fp16Mode == enabled_t::True)
+        throw StringError("WinML: use onnxUseFP16 = auto for " + winmlSelectedEp);
+      else if(ctx->fp16Mode == enabled_t::False)
+        logAndShow(
+          logger,
+          "WinML: WARNING - onnxUseFP16 = false cannot be enforced for " + winmlSelectedEp +
+          "; using provider default precision.");
+      sessionOpts.AddConfigEntry("session.record_ep_graph_assignment_info", "1");
+      sessionOpts.AppendExecutionProvider_V2(ctx->env, {device}, options);
+    }
+#endif
     else if(provider == "directml") {
 #ifdef _WIN32
 #if defined(KATAGO_ONNX_HAS_DML_PROVIDER_FACTORY)
@@ -825,6 +1079,23 @@ struct ComputeHandle {
     }
 
     session = std::make_unique<Ort::Session>(ctx->env, onnxBytes.data(), onnxBytes.size(), sessionOpts);
+#ifdef KATAGO_WINML
+    if(provider == "winml") {
+      size_t assigned = 0;
+      size_t total = 0;
+      for(auto subgraph : session->GetEpGraphAssignmentInfo()) {
+        size_t count = subgraph.GetNodes().size();
+        total += count;
+        if(subgraph.GetEpName() == winmlSelectedEp)
+          assigned += count;
+      }
+      if(logger)
+        logger->write("WinML: " + winmlSelectedEp + " assigned " + std::to_string(assigned) +
+                      " of " + std::to_string(total) + " graph nodes.");
+      if(assigned == 0)
+        throw StringError("WinML: no graph nodes were assigned to " + winmlSelectedEp);
+    }
+#endif
 
     Ort::AllocatorWithDefaultOptions allocator;
     size_t numInputs = session->GetInputCount();
@@ -1099,7 +1370,7 @@ static void computeStartupCheckReference(
       casePtrs.push_back(&c);
     // No logger, since the handle's messages about its provider and graph would read as if they
     // described the handles that serve queries.
-    ComputeHandle reference(ctx, loadedModel, NULL, -1, -1, requireExactNNLen, transformerNHWC, true);
+    ComputeHandle reference(ctx, loadedModel, NULL, -1, -1, requireExactNNLen, transformerNHWC, true, 1);
     std::unique_ptr<InputBuffers, InputBuffersDeleter> inputBuffers(
       NeuralNet::createInputBuffers(&loadedModel, (int)cases.size(), ctx->nnXLen, ctx->nnYLen));
     vector<StartupCheckOutput> outputs = evalStartupCheckCases(&reference, inputBuffers.get(), loadedModel, casePtrs);
@@ -1220,7 +1491,7 @@ ComputeHandle* NeuralNet::createComputeHandle(
   }
   auto makeHandle = [&](bool nhwc) {
     return std::unique_ptr<ComputeHandle>(new ComputeHandle(
-      context, *loadedModel, logger, gpuIdxForThisThread, serverThreadIdx, requireExactNNLen, nhwc, false));
+      context, *loadedModel, logger, gpuIdxForThisThread, serverThreadIdx, requireExactNNLen, nhwc, false, maxBatchSize));
   };
   std::unique_ptr<ComputeHandle> handle = makeHandle(transformerNHWC);
   if(!runCheck || context->startupCheckCases.empty())
@@ -1260,6 +1531,10 @@ ComputeHandle* NeuralNet::createComputeHandle(
   string deviceDescription = "onnxProvider = " + threadProvider;
   if(threadProvider == "openvino")
     deviceDescription += " on device " + openvinoDeviceWithIndex(getThreadDeviceType(context, serverThreadIdx), gpuIdxForThisThread);
+#ifdef KATAGO_WINML
+  else if(threadProvider == "winml")
+    deviceDescription += " (" + handle->winmlSelectedEp + ") on device " + Global::intToString(std::max(gpuIdxForThisThread, 0));
+#endif
   else if(threadProvider != "cpu")
     deviceDescription += " on device " + Global::intToString(std::max(gpuIdxForThisThread, 0));
   string hints;
@@ -1712,8 +1987,8 @@ std::string NeuralNet::getRuntimeBackendDetail(ConfigParser& cfg) {
   if(detail.empty())
     return detail;
 
-  // OpenVINO is the only provider that can target device classes differing in numerics without a
-  // change of provider name. The rest are single-class by construction: the CPU, or a GPU-like
+  // OpenVINO and WinML can target device classes differing in numerics without a change of
+  // provider name. The rest are single-class by construction: the CPU, or a GPU-like
   // accelerator picked by device index.
   if(detail == "openvino") {
     string defaultDeviceType =
@@ -1736,6 +2011,15 @@ std::string NeuralNet::getRuntimeBackendDetail(ConfigParser& cfg) {
     for(const string& name : deviceNames)
       detail += "-" + name;
   }
+#ifdef KATAGO_WINML
+  else if(detail == "winml") {
+    const string type = cfg.contains("onnxWinMLDeviceType") ? Global::toUpper(cfg.getString("onnxWinMLDeviceType")) : "AUTO";
+    if(type == "AUTO")
+      detail += "-auto";
+    else
+      detail += "-" + reportedDeviceName(type);
+  }
+#endif
   return detail;
 }
 
@@ -1772,6 +2056,14 @@ NeuralNet::BatchPolicy NeuralNet::getBatchPolicy(ConfigParser& cfg) {
   // FixedShape: padding a batch that did not need it costs some wasted rows, while failing to pad
   // one that did costs a recompile per evaluation.
   string provider = getRequiredProviderLowercase(cfg);
+#ifdef KATAGO_WINML
+  if(provider == "winml") {
+    const string type = winMLDeviceType(cfg);
+    const string ep = winMLRequestedProvider(cfg);
+    if(type == "CPU" || winMLSelectsBundledCpu(type, ep))
+      provider = "cpu";
+  }
+#endif
   enabled_t padBatchMode = cfg.contains("onnxPadBatch") ? cfg.getEnabled("onnxPadBatch") : enabled_t::Auto;
 
   string defaultDeviceType =
@@ -1795,6 +2087,14 @@ void NeuralNet::printDevices() {
   cout << "https://github.com/lightvector/KataGo/blob/master/Compiling.md#execution-providers" << endl;
   cout << "Set onnxProvider (e.g. 'openvino') plus provider-specific options in the config." << endl;
   cout << endl;
+#ifdef KATAGO_WINML
+  cout << "Windows ML provider options (onnxProvider = winml):" << endl;
+  cout << "  onnxWinMLDeviceType = AUTO              (AUTO, NPU, GPU or CPU)" << endl;
+  cout << "  onnxWinMLExecutionProvider = AUTO       (AUTO or full EP name, see cpp/WinML.md)" << endl;
+  cout << "  onnxWinMLAutoInstall = false            (allow downloading certified providers)" << endl;
+  cout << "  onnxWinMLAllowFallback = true           (try other providers if unavailable)" << endl;
+  cout << endl;
+#endif
   cout << "OpenVINO provider options:" << endl;
   cout << "  onnxOpenVINODeviceType = GPU            (default; GPU, NPU, GPU.0, GPU.1, etc.)" << endl;
   cout << "  Also supports OpenVINO multi-device strings:" << endl;
